@@ -1,0 +1,540 @@
+// Web addresses: build them from any text without mistakes, and take them apart.
+//
+// `url.join("https://api.example.com/items", [name])?` is safe for every `name`: spaces, `/`
+// and `?` in it stay part of the name. Then add `with_field` or `with_query`, and give the
+// text to `net.get` or `net.send`.
+
+// A web address in parts, as they are written there: `path`, `query` and `fragment` can hold
+// signs such as `%20`. Use `segments`, `field` and `fields` for plain text. The scheme and
+// the host are in small letters. `user` is what stands before `@`, which is not the host.
+pub struct Url {
+    scheme: string,
+    user: Option<string>,
+    host: string,
+    port: Option<int>,
+    path: string,
+    query: Option<string>,
+    fragment: Option<string>,
+}
+
+const HEX: string = "0123456789ABCDEF"
+
+// Any text as one part of an address: `a b/ü` is `a%20b%2F%C3%BC`.
+pub fn encode(text: string) -> string {
+    let digits = HEX.chars()
+    let mut out: Array<string> = []
+    for c in text.chars() {
+        if is_plain(c) {
+            out.push("{c}")
+        } else {
+            for byte in bytes(c) {
+                out.push("%{digits[byte / 16]}{digits[byte % 16]}")
+            }
+        }
+    }
+    out.join("")
+}
+
+// The text that `encode` was given. `None` if a `%` has no two digits after it, or if the
+// signs are no UTF-8. A `+` stays a `+`; in a query it often means a space, as in `field`.
+pub fn decode(text: string) -> Option<string> {
+    let chars = text.chars()
+    let mut out: Array<char> = []
+    let mut at = 0
+    while at < chars.len() {
+        if chars[at] != '%' {
+            out.push(chars[at])
+            at += 1
+            continue
+        }
+        let first = byte_at(chars, at)?
+        at += 3
+        if first < 0x80 {
+            out.push(char(first))
+            continue
+        }
+        let more = if first >= 0xC2 && first < 0xE0 {
+            1
+        } else if first >= 0xE0 && first < 0xF0 {
+            2
+        } else if first >= 0xF0 && first < 0xF5 {
+            3
+        } else {
+            return None
+        }
+        let mut code = first % (64 >> more)
+        for _i in 0..more {
+            let next = byte_at(chars, at)?
+            if next < 0x80 || next >= 0xC0 {
+                return None
+            }
+            code = code * 64 + next % 64
+            at += 3
+        }
+        // No halves of characters, and no longer form than needed.
+        let least = if more == 1 { 0x80 } else if more == 2 { 0x800 } else { 0x10000 }
+        if code < least || code > 0x10FFFF || code >= 0xD800 && code < 0xE000 {
+            return None
+        }
+        out.push(char(code))
+    }
+    Some(out.join(""))
+}
+
+// `base` with more parts of a path, each any text: `join("https://a.org/v1", ["items", "x/y"])`
+// is `https://a.org/v1/items/x%2Fy`. `Err` for a part that is empty, `.` or `..`, since that
+// is another place: a `DELETE` of `items/` and a missing name could remove all items.
+pub fn join(base: string, parts: Array<string>) -> Result<string, string> {
+    let start = parse(base)?
+    if start.query != None || start.fragment != None {
+        return Err("`{base}` has a `?` or `#`: add the path before them")
+    }
+    let mut out = text(start)
+    if out.slice(out.len() - 1, out.len()) == "/" {
+        out = out.slice(0, out.len() - 1)
+    }
+    for i in 0..parts.len() {
+        if parts[i] == "" || parts[i] == "." || parts[i] == ".." {
+            return Err("part {i} of the path after `{base}` is `{parts[i]}`")
+        }
+        out += "/" + encode(parts[i])
+    }
+    Ok(out)
+}
+
+// `address` with one more field in its query. For a name with several values, call it for
+// each: `with_field(with_field(address, "tag", "a"), "tag", "b")`.
+pub fn with_field(address: string, name: string, value: string) -> string {
+    let parts = address.split("#")
+    let before = parts[0]
+    let sign = if !before.contains("?") {
+        "?"
+    } else if before.slice(before.len() - 1, before.len()) == "?" {
+        ""
+    } else {
+        "&"
+    }
+    let mut out = before + sign + encode(name) + "=" + encode(value)
+    if parts.len() > 1 {
+        out += "#" + parts.slice(1, parts.len()).join("#")
+    }
+    out
+}
+
+// `address` with these fields in its query, in their order.
+pub fn with_query(address: string, fields: Map<string, string>) -> string {
+    let mut out = address
+    for name in fields.keys() {
+        out = with_field(out, name, fields.get(name).or(""))
+    }
+    out
+}
+
+// Fields as the body of a form, for `net.send` with the header `content-type` set to
+// `application/x-www-form-urlencoded`.
+pub fn form(fields: Map<string, string>) -> string {
+    let mut out: Array<string> = []
+    for name in fields.keys() {
+        out.push(encode(name) + "=" + encode(fields.get(name).or("")))
+    }
+    out.join("&")
+}
+
+// Take an address apart. `Err` if it has no scheme and host, or has a character that must
+// be written with `%`, such as a space or `ü`.
+pub fn parse(address: string) -> Result<Url, string> {
+    let chars = address.chars()
+    for i in 0..chars.len() {
+        if !is_allowed(chars[i]) {
+            return Err("`{address}` is no address: character {i + 1} must be encoded")
+        }
+        if chars[i] == '%' && byte_at(chars, i) == None {
+            return Err("`{address}` is no address: `%` needs two hexadecimal digits")
+        }
+    }
+    let parts = split_parts(address)
+    let scheme = match parts.scheme {
+        Some(s) => s,
+        None => return Err("`{address}` has no scheme such as `https://`"),
+    }
+    let authority = match parts.authority {
+        Some(a) if a != "" => a,
+        _ => return Err("`{address}` has no host"),
+    }
+    let at = authority.split("@")
+    let user = if at.len() > 1 { Some(at.slice(0, at.len() - 1).join("@")) } else { None }
+    let place = at[at.len() - 1]
+    // The numbers of IPv6 have `:` too, between `[` and `]`.
+    let ends = place.split("]")
+    let after = ends[ends.len() - 1]
+    let colon = after.split(":")
+    let host = place.slice(0, place.len() - after.len() + colon[0].len())
+    let port = if colon.len() == 1 || colon.len() == 2 && colon[1] == "" {
+        None
+    } else if colon.len() == 2 && is_number(colon[1]) && colon[1].to_int().or(65536) < 65536 {
+        colon[1].to_int()
+    } else {
+        return Err("`{address}` has a wrong port")
+    }
+    if !is_host(host) {
+        return Err("`{address}` has a wrong host: `{host}`")
+    }
+    Ok(
+        Url {
+            scheme: scheme.to_lower(),
+            user,
+            host: host.to_lower(),
+            port,
+            path: parts.path,
+            query: parts.query,
+            fragment: parts.fragment,
+        },
+    )
+}
+
+// The address as text.
+pub fn text(address: Url) -> string {
+    let user = match address.user {
+        Some(u) => u + "@",
+        None => "",
+    }
+    let port = match address.port {
+        Some(p) => ":{p}",
+        None => "",
+    }
+    address.scheme +
+        "://" +
+        user +
+        address.host +
+        port +
+        rest(address.path, address.query, address.fragment)
+}
+
+// The parts of the path as plain text: `/a%20b/c` is `["a b", "c"]`. A part that `decode`
+// refuses stays as it is written.
+pub fn segments(address: Url) -> Array<string> {
+    let mut out: Array<string> = []
+    for part in address.path.split("/") {
+        out.push(decode(part).or(part))
+    }
+    if out[0] == "" {
+        out.slice(1, out.len())
+    } else {
+        out
+    }
+}
+
+// The first value of a field of the query, as plain text. `None` if there is no such field.
+pub fn field(address: Url, name: string) -> Option<string> {
+    let all = fields(address, name)
+    if all.len() > 0 {
+        Some(all[0])
+    } else {
+        None
+    }
+}
+
+// All values of a field of the query, as plain text. Here `+` means a space.
+pub fn fields(address: Url, name: string) -> Array<string> {
+    let mut out: Array<string> = []
+    for pair in address.query.or("").split("&") {
+        let sides = pair.split("=")
+        if pair != "" && query_text(sides[0]) == name {
+            out.push(query_text(sides.slice(1, sides.len()).join("=")))
+        }
+    }
+    out
+}
+
+// Where a link of the page `base` leads: `resolve("https://a.org/x/y", "../z")` is
+// `https://a.org/z`. Also for the new address that a service names. Look at the `host` of
+// the result before you send a token there.
+pub fn resolve(base: string, link: string) -> Result<string, string> {
+    let from = parse(base)?
+    let to = split_parts(link)
+    if to.scheme != None {
+        return Ok(cleaned(parse(link)?))
+    }
+    if to.authority != None {
+        return Ok(cleaned(parse(from.scheme + ":" + link)?))
+    }
+    let mut out = from
+    out.fragment = to.fragment
+    if to.path == "" {
+        if to.query != None {
+            out.query = to.query
+        }
+        return Ok(text(parse(text(out))?))
+    }
+    out.query = to.query
+    if to.path.starts_with("/") {
+        out.path = to.path
+    } else {
+        let parts = from.path.split("/")
+        out.path = parts.slice(0, parts.len() - 1).join("/") + "/" + to.path
+    }
+    Ok(cleaned(parse(text(out))?))
+}
+
+struct Parts {
+    scheme: Option<string>,
+    authority: Option<string>,
+    path: string,
+    query: Option<string>,
+    fragment: Option<string>,
+}
+
+fn split_parts(address: string) -> Parts {
+    let mut left = address
+    let mut fragment: Option<string> = None
+    let mut query: Option<string> = None
+    let mut scheme: Option<string> = None
+    let mut authority: Option<string> = None
+    let hash = left.split("#")
+    if hash.len() > 1 {
+        left = hash[0]
+        fragment = Some(hash.slice(1, hash.len()).join("#"))
+    }
+    let question = left.split("?")
+    if question.len() > 1 {
+        left = question[0]
+        query = Some(question.slice(1, question.len()).join("?"))
+    }
+    let colon = left.split(":")
+    if colon.len() > 1 && is_scheme(colon[0]) {
+        scheme = Some(colon[0])
+        left = left.slice(colon[0].len() + 1, left.len())
+    }
+    if left.starts_with("//") {
+        let name = left.slice(2, left.len()).split("/")[0]
+        authority = Some(name)
+        left = left.slice(2 + name.len(), left.len())
+    }
+    Parts { scheme, authority, path: left, query, fragment }
+}
+
+fn rest(path: string, query: Option<string>, fragment: Option<string>) -> string {
+    let after = match query {
+        Some(q) => "?" + q,
+        None => "",
+    }
+    let end = match fragment {
+        Some(f) => "#" + f,
+        None => "",
+    }
+    path + after + end
+}
+
+// Without `.` and `..` in the path.
+fn cleaned(address: Url) -> string {
+    let mut out = address
+    let parts = address.path.split("/")
+    let mut kept: Array<string> = []
+    for i in 1..parts.len() {
+        let last = i == parts.len() - 1
+        if parts[i] == ".." {
+            let _ = kept.pop()
+        }
+        if parts[i] != "." && parts[i] != ".." {
+            kept.push(parts[i])
+        } else if last {
+            kept.push("")
+        }
+    }
+    out.path = if parts.len() > 1 { "/" + kept.join("/") } else { "" }
+    text(out)
+}
+
+fn query_text(written: string) -> string {
+    let spaced = written.replace("+", " ")
+    decode(spaced).or(spaced)
+}
+
+fn is_number(s: string) -> bool {
+    for c in s.chars() {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    s != ""
+}
+
+fn is_plain(c: char) -> bool {
+    match c {
+        'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' | '_' | '~' => true,
+        _ => false,
+    }
+}
+
+fn is_allowed(c: char) -> bool {
+    is_plain(c) || "%:/?#[]@!$&'()*+,;=".contains("{c}")
+}
+
+fn is_scheme(s: string) -> bool {
+    let chars = s.chars()
+    for i in 0..chars.len() {
+        let good = match chars[i] {
+            'a'..='z' | 'A'..='Z' => true,
+            '0'..='9' | '+' | '-' | '.' => i > 0,
+            _ => false,
+        }
+        if !good {
+            return false
+        }
+    }
+    chars.len() > 0
+}
+
+fn is_host(host: string) -> bool {
+    let chars = host.chars()
+    let numbers = host.starts_with("[")
+    if numbers && (chars.len() < 4 || chars[chars.len() - 1] != ']') {
+        return false
+    }
+    let inner = if numbers { chars.slice(1, chars.len() - 1) } else { chars }
+    for c in inner {
+        let good = if numbers {
+            c == ':' || c == '.' || hex(c) != None
+        } else {
+            is_plain(c) && c != '~'
+        }
+        if !good {
+            return false
+        }
+    }
+    chars.len() > 0
+}
+
+fn hex(c: char) -> Option<int> {
+    match c {
+        '0'..='9' => Some(int(c.code() - '0'.code())),
+        'a'..='f' => Some(int(c.code() - 'a'.code()) + 10),
+        'A'..='F' => Some(int(c.code() - 'A'.code()) + 10),
+        _ => None,
+    }
+}
+
+// The number of the `%C3` at `at`.
+fn byte_at(chars: Array<char>, at: int) -> Option<int> {
+    if at + 2 >= chars.len() || chars[at] != '%' {
+        return None
+    }
+    Some(hex(chars[at + 1])? * 16 + hex(chars[at + 2])?)
+}
+
+// The bytes of a character in UTF-8.
+fn bytes(c: char) -> Array<int> {
+    let code = int(c.code())
+    if code < 0x80 {
+        [code]
+    } else if code < 0x800 {
+        [0xC0 + code / 64, 0x80 + code % 64]
+    } else if code < 0x10000 {
+        [0xE0 + code / 4096, 0x80 + code / 64 % 64, 0x80 + code % 64]
+    } else {
+        [0xF0 + code / 262144, 0x80 + code / 4096 % 64, 0x80 + code / 64 % 64, 0x80 + code % 64]
+    }
+}
+
+fn read(address: string) -> Url {
+    match parse(address) {
+        Ok(u) => u,
+        Err(e) => panic(e),
+    }
+}
+
+test "encodes" {
+    assert(encode("a b/ü?😀~") == "a%20b%2F%C3%BC%3F%F0%9F%98%80~" && encode("") == "")
+    assert(decode("a%20b%2f%C3%BC%F0%9F%98%80+") == Some("a b/ü😀+"))
+    for bad in ["%", "%2", "%zz", "%FF", "%C3", "%C3a", "%C0%80", "%ED%A0%80", "%F4%90%80%80"] {
+        assert(decode(bad) == None)
+    }
+}
+
+test "joins" {
+    assert(join("https://a.org", ["items", "x/y z"]) == Ok("https://a.org/items/x%2Fy%20z"))
+    assert(join("https://a.org/v1/", ["7"]) == Ok("https://a.org/v1/7"))
+    assert(join("https://a.org/v1", []) == Ok("https://a.org/v1"))
+    assert(
+        join("https://a.org", ["a", ".."]) ==
+            Err("part 1 of the path after `https://a.org` is `..`"),
+    )
+    assert(join("https://a.org", [""]) == Err("part 0 of the path after `https://a.org` is ``"))
+    assert(
+        join("https://a.org?x=1", ["a"]) ==
+            Err("`https://a.org?x=1` has a `?` or `#`: add the path before them"),
+    )
+    assert(join("a.org", ["a"]) == Err("`a.org` has no scheme such as `https://`"))
+}
+
+test "adds fields" {
+    let mut all: Map<string, string> = map()
+    all.set("q", "salt & pepper")
+    all.set("page", "2")
+    assert(with_query("https://a.org/s", all) == "https://a.org/s?q=salt%20%26%20pepper&page=2")
+    assert(with_field("https://a.org/s?x=1#top", "y", "=") == "https://a.org/s?x=1&y=%3D#top")
+    assert(with_field("https://a.org?", "y", "1") == "https://a.org?y=1")
+    assert(form(all) == "q=salt%20%26%20pepper&page=2" && form(map()) == "")
+}
+
+test "takes apart" {
+    let u = read("HTTPS://ann:x@Shop.example.com:8080/a%20b/c?tag=x+y&tag=%C3%BC&n#end")
+    assert(u.scheme == "https" && u.host == "shop.example.com" && u.port == Some(8080))
+    assert(u.user == Some("ann:x") && u.path == "/a%20b/c" && u.fragment == Some("end"))
+    assert(segments(u) == ["a b", "c"] && fields(u, "tag") == ["x y", "ü"])
+    assert(field(u, "tag") == Some("x y") && field(u, "n") == Some("") && field(u, "z") == None)
+    assert(text(u) == "https://ann:x@shop.example.com:8080/a%20b/c?tag=x+y&tag=%C3%BC&n#end")
+    // The host is what comes after the last `@`.
+    assert(read("https://bank.example@evil.example/").host == "evil.example")
+    let six = read("http://[2001:db8::1]:80")
+    assert(six.host == "[2001:db8::1]" && six.port == Some(80) && segments(six) == [])
+}
+
+test "refuses what is no address" {
+    let wrong = [
+        "", "a.org", "/a", "mailto:ann@a.org", "https://", "https:///a", "https://a b.org",
+        "https://a.org/ü", "https://a.org/%2", "https://a.org:x", "https://a.org:99999",
+        "https://a.org:1:2", "https://[::1", "https://a.org\\b", "https://a_b!.org",
+        "https://a.org/\n",
+    ]
+    for bad in wrong {
+        match parse(bad) {
+            Ok(u) => panic("accepted: {u}"),
+            Err(_) => {}
+        }
+    }
+}
+
+test "follows links" {
+    let base = "http://a/b/c/d;p?q"
+    let pairs = [
+        ["g", "http://a/b/c/g"],
+        ["./g", "http://a/b/c/g"],
+        ["g/", "http://a/b/c/g/"],
+        ["/g", "http://a/g"],
+        ["//g", "http://g"],
+        ["?y", "http://a/b/c/d;p?y"],
+        ["g?y", "http://a/b/c/g?y"],
+        ["#s", "http://a/b/c/d;p?q#s"],
+        ["g#s", "http://a/b/c/g#s"],
+        [";x", "http://a/b/c/;x"],
+        ["", "http://a/b/c/d;p?q"],
+        [".", "http://a/b/c/"],
+        ["..", "http://a/b/"],
+        ["../g", "http://a/b/g"],
+        ["../..", "http://a/"],
+        ["../../../g", "http://a/g"],
+        ["/./g", "http://a/g"],
+        ["g.", "http://a/b/c/g."],
+        ["./g/.", "http://a/b/c/g/"],
+        ["g/../h", "http://a/b/c/h"],
+        ["g;x=1/../y", "http://a/b/c/y"],
+        ["g?y/../x", "http://a/b/c/g?y/../x"],
+        ["https://b.org/x", "https://b.org/x"],
+    ]
+    for pair in pairs {
+        assert(resolve(base, pair[0]) == Ok(pair[1]))
+    }
+    assert(resolve("http://a.org", "g") == Ok("http://a.org/g"))
+    assert(resolve(base, "a b").or("bad") == "bad")
+}
